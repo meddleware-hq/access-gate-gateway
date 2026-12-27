@@ -257,7 +257,9 @@ fn location_parts(location: &str) -> (String, String) {
     (host, path)
 }
 
-/// Classify an origin's answer to a request made without the lock's credential. A 401 or 403 from Cloudflare Access (it names `cf-access-domain`) or a redirect to the Access login means locked; a 401, 403 or redirect from anywhere else, or a 2xx, means open; a zone challenge (`cf-mitigated: challenge`) proves nothing; any other status (a 404 or a 5xx, say) is not a refusal by Access, so it counts as open.
+/// Classify an origin's answer to a request made without the lock's credential. Locked means the lock itself refused it: a 401 from the origin verifier
+/// (`relay-origin-proxy`, recognised by its `DPoP` challenge), or, for an origin behind Cloudflare Access, a 401 or 403 that names `cf-access-domain` or a
+/// redirect to the Access login. A refusal from anywhere else, or a 2xx, means open.
 pub fn classify_origin_response(status: u16, headers: &[(String, String)]) -> (OriginLock, String) {
     // Bot Fight Mode can challenge a CI runner before Access sees it. That proves nothing either way.
     if get(headers, "cf-mitigated") == Some("challenge") {
@@ -266,7 +268,14 @@ pub fn classify_origin_response(status: u16, headers: &[(String, String)]) -> (O
             format!("HTTP {status}, the zone challenged this client (cf-mitigated: challenge)"),
         );
     }
-    // A refusal is only proof of the lock when Access itself made it.
+    // The origin verifier's own refusal: 401 and a DPoP challenge (RFC 9449 section 7.1). No other part of the path answers that way.
+    if status == 401 && get(headers, "www-authenticate").is_some_and(|v| v.starts_with("DPoP")) {
+        return (
+            OriginLock::Locked,
+            "HTTP 401 from the origin verifier (DPoP challenge)".to_string(),
+        );
+    }
+    // Any other refusal is only proof of a lock when Access itself made it.
     if status == 401 || status == 403 {
         return if get(headers, "cf-access-domain").is_some() {
             (
@@ -277,7 +286,7 @@ pub fn classify_origin_response(status: u16, headers: &[(String, String)]) -> (O
             (
                 OriginLock::Open,
                 format!(
-                    "HTTP {status} but not from Cloudflare Access (no cf-access-domain header)"
+                    "HTTP {status} but neither from the origin verifier (no DPoP challenge) nor from Cloudflare Access (no cf-access-domain header)"
                 ),
             )
         };
@@ -304,13 +313,13 @@ pub fn classify_origin_response(status: u16, headers: &[(String, String)]) -> (O
         return (
             OriginLock::Open,
             // The worst case: the origin served content to a caller with no credential.
-            format!("HTTP {status}: the origin answered a request without the service token"),
+            format!("HTTP {status}: the origin answered a request without the Worker's credential"),
         );
     }
     (
         OriginLock::Open,
         // Anything else (404, 5xx) was not a refusal by Access, so the lock cannot be shown to hold.
-        format!("HTTP {status}: not an Access refusal"),
+        format!("HTTP {status}: not a refusal by the lock"),
     )
 }
 
@@ -499,6 +508,18 @@ mod tests {
         }
     }
 
+    /// The origin verifier's refusal (401 with a DPoP challenge) means the origin is locked.
+    #[test]
+    fn a_dpop_challenge_is_locked() {
+        let headers = h(&[
+            ("server", "cloudflare"),
+            ("www-authenticate", "DPoP error=\"invalid_token\""),
+        ]);
+        let (state, detail) = classify_origin_response(401, &headers);
+        assert_eq!(state, OriginLock::Locked);
+        assert!(detail.contains("origin verifier"));
+    }
+
     /// A redirect to the access login is locked.
     #[test]
     fn a_redirect_to_the_access_login_is_locked() {
@@ -515,6 +536,16 @@ mod tests {
     #[test]
     fn a_refusal_that_is_not_access_is_open() {
         assert_eq!(classify_origin_response(401, &[]).0, OriginLock::Open);
+        // Another scheme's challenge is not the verifier's.
+        assert_eq!(
+            classify_origin_response(401, &h(&[("www-authenticate", "Bearer")])).0,
+            OriginLock::Open
+        );
+        // The verifier refuses with 401; the same challenge on an answer that served content proves nothing.
+        assert_eq!(
+            classify_origin_response(200, &h(&[("www-authenticate", "DPoP")])).0,
+            OriginLock::Open
+        );
         assert_eq!(
             classify_origin_response(403, &h(&[("server", "cloudflare")])).0,
             OriginLock::Open

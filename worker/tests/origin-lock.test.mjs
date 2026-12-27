@@ -82,6 +82,15 @@ describe('check-origin-locked.sh', () => {
     } finally { await o.close() }
   })
 
+  it('passes when the origin verifier refuses every probe with a DPoP challenge', async () => {
+    const o = await origin(() => [401, { 'www-authenticate': 'DPoP error="invalid_token"' }])
+    try {
+      const r = await run(test(o.url))
+      assert.equal(r.status, 0, r.out)
+      assert.match(r.out, /origin verifier/)
+    } finally { await o.close() }
+  })
+
   it('passes on a redirect to the Access login', async () => {
     const o = await origin(() => [302, { location: 'https://team.cloudflareaccess.com/cdn-cgi/access/login/x?kid=1' }])
     try { assert.equal((await run(test(o.url))).status, 0) } finally { await o.close() }
